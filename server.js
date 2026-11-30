@@ -1,6 +1,9 @@
 // ============================================================
 //  سيرفر أونلاين للعبة «تايكون البيتزا»
 //  Node.js + Express + Socket.io
+//  - حسابات لاعبين محفوظة على السيرفر (accounts.json): تسجيل / دخول /
+//    حفظ تقدم كل لاعب ومطعمه — الدخول من أي جهاز بنفس الاسم وكلمة السر
+//    يرجّع المطعم زي ما اتساب بالظبط (POST /api/register, /api/login, /api/save)
 //  - لوحة صدارة عالمية لحظية حسب الفلوس
 //  - شات عام بين اللاعبين المتصلين
 //  - حدث مهرجان بيتزا كل 10 دقائق: دخل ×2 لمدة دقيقتين
@@ -18,11 +21,22 @@ const PORT = Number(process.env.PORT || 3000);
 const FESTIVAL_INTERVAL_MS = Number(process.env.FESTIVAL_INTERVAL_MINUTES || 10) * 60 * 1000;
 const FESTIVAL_DURATION_MS = Number(process.env.FESTIVAL_DURATION_MINUTES || 2) * 60 * 1000;
 const SAVE_PATH = path.join(__dirname, 'players.json');
+const ACCOUNTS_PATH = path.join(__dirname, 'accounts.json');
 const MAX_CHAT_LEN = 200;
 const MAX_NAME_LEN = 20;
 const MIN_NAME_LEN = 2;
+const MAX_SAVE_BYTES = 400 * 1024; // أقصى حجم لحفظ لعبة واحد
 
 const app = express();
+app.use(express.json({ limit: '512kb' }));
+// CORS لطلبات الحسابات القادمة من صفحة اللعبة (أصل مختلف)
+app.use((req, res, next) => {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.sendStatus(204);
+  next();
+});
 const server = http.createServer(app);
 const io = new Server(server, {
   cors: { origin: '*', methods: ['GET', 'POST'] },
@@ -52,6 +66,35 @@ try {
 } catch (e) {
   console.log('ملف الحفظ مش سليم، هنبدأ من جديد:', e.message);
   savedPlayers = {};
+}
+
+// ---------- حسابات اللاعبين ----------
+// accounts.json: { nameKey: { name, pass, save, createdAt, updatedAt } }
+// pass هي بصمة كلمة السر اللي اللعبة بتبعتها (مش كلمة السر نفسها)،
+// و save هي بيانات تقدم اللاعب ومطعمه كاملة زي ما اللعبة بتحفظها.
+let accounts = {};
+try {
+  if (fs.existsSync(ACCOUNTS_PATH)) {
+    accounts = JSON.parse(fs.readFileSync(ACCOUNTS_PATH, 'utf8') || '{}');
+  }
+} catch (e) {
+  console.log('ملف الحسابات مش سليم، هنبدأ من جديد:', e.message);
+  accounts = {};
+}
+
+function saveAccountsToDisk() {
+  try {
+    fs.writeFileSync(ACCOUNTS_PATH, JSON.stringify(accounts), 'utf8');
+  } catch (e) {
+    console.log('فشل حفظ accounts.json:', e.message);
+  }
+}
+
+function findAccount(name, pass) {
+  const acc = accounts[String(name || '').toLowerCase()];
+  if (!acc) return { error: 'no_account', status: 404 };
+  if (typeof pass !== 'string' || acc.pass !== pass) return { error: 'bad_pass', status: 401 };
+  return { acc };
 }
 
 function savePlayersToDisk() {
@@ -137,7 +180,56 @@ setTimeout(startFestival, 2 * 60 * 1000);
 app.use(express.static(path.join(__dirname, 'public')));
 
 app.get('/health', (req, res) => {
-  res.json({ ok: true, online: players.size, festivalActive });
+  res.json({ ok: true, online: players.size, festivalActive, accounts: Object.keys(accounts).length });
+});
+
+// ---------- API الحسابات ----------
+// إنشاء حساب جديد على السيرفر
+app.post('/api/register', (req, res) => {
+  const name = cleanText(req.body && req.body.name, MAX_NAME_LEN);
+  const pass = req.body && req.body.pass;
+  if (name.length < MIN_NAME_LEN) {
+    return res.status(400).json({ ok: false, error: 'bad_name', message: 'الاسم لازم يكون حرفين على الأقل.' });
+  }
+  if (typeof pass !== 'string' || pass.length < 4 || pass.length > 80) {
+    return res.status(400).json({ ok: false, error: 'bad_pass', message: 'كلمة السر مش صالحة.' });
+  }
+  const key = name.toLowerCase();
+  if (accounts[key]) {
+    return res.status(409).json({ ok: false, error: 'name_taken', message: 'الاسم ده متاخد خلاص.' });
+  }
+  accounts[key] = { name, pass, save: null, createdAt: Date.now(), updatedAt: Date.now() };
+  saveAccountsToDisk();
+  console.log(`🆕 حساب جديد: ${name} (إجمالي الحسابات: ${Object.keys(accounts).length})`);
+  res.json({ ok: true, name });
+});
+
+// تسجيل دخول: يرجّع حفظ اللعبة المحفوظ على السيرفر (لو موجود) عشان اللاعب يكمل من أي جهاز
+app.post('/api/login', (req, res) => {
+  const name = cleanText(req.body && req.body.name, MAX_NAME_LEN);
+  const { acc, error, status } = findAccount(name, req.body && req.body.pass);
+  if (!acc) return res.status(status).json({ ok: false, error });
+  res.json({ ok: true, name: acc.name, save: acc.save || null });
+});
+
+// حفظ تقدم اللاعب ومطعمه على السيرفر
+app.post('/api/save', (req, res) => {
+  const name = cleanText(req.body && req.body.name, MAX_NAME_LEN);
+  const { acc, error, status } = findAccount(name, req.body && req.body.pass);
+  if (!acc) return res.status(status).json({ ok: false, error });
+  const save = req.body && req.body.save;
+  if (!save || typeof save !== 'object' || Array.isArray(save)) {
+    return res.status(400).json({ ok: false, error: 'bad_save', message: 'بيانات الحفظ مش صالحة.' });
+  }
+  let size = 0;
+  try { size = JSON.stringify(save).length; } catch (e) { size = Infinity; }
+  if (size > MAX_SAVE_BYTES) {
+    return res.status(413).json({ ok: false, error: 'save_too_big', message: 'حجم الحفظ أكبر من المسموح.' });
+  }
+  acc.save = save;
+  acc.updatedAt = Date.now();
+  saveAccountsToDisk();
+  res.json({ ok: true, savedAt: acc.updatedAt });
 });
 
 app.get('/api/leaderboard', (req, res) => {
@@ -247,6 +339,7 @@ setInterval(savePlayersToDisk, 60 * 1000);
 function shutdown(signal) {
   console.log(`\nإغلاق السيرفر (${signal})... حفظ اللاعبين`);
   savePlayersToDisk();
+  saveAccountsToDisk();
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3000);
 }
